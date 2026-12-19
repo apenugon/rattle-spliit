@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "spliit_cli",
+    srcs = glob(["src/**/*.rt"]),
+    deps = [
+        "@rattle//library/std",
+        "//:rattle_spliit",
+        "@rattle_fin//money:fin_money",
+        "@rattle_fin//allocate:fin_allocate",
+        "@rattle_fin//settlement:fin_settlement",
+        "@rattle_fin//ledger:fin_ledger",
+    ],
+)

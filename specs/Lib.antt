@@ -1,0 +1,12 @@
+-- Copyright 2026 rattle-spliit contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mathematical specifications for rattle-spliit (re-exported from rattle-fin).
+
+pub from Rattle.fin_money.specs use ValueEq
+pub from Rattle.fin_money.specs.Sums use sum_z, sum_z-perm
+pub from Rattle.fin_allocate.specs use IsAllocation, InQuota, even_split_sum
+pub from Rattle.fin_ledger.specs use IsBalanced, PostingVal, balanced_append, currency_sum
+pub from Rattle.fin_settlement.specs use
+    AllValidTransfers, BalVal, XferVal, balance_sum, settlement_step_preserves_sum,
+    single_xfer_zero_sum, valid_transfers_snoc, xfer_effect

@@ -1,0 +1,644 @@
+// Copyright 2026 rattle-spliit contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Formally verified Rattle port of spliit-app/spliit (3,147+ stars, TypeScript, MIT).
+//!
+//! Routes all splitting through `fin_allocate`, double-entry balances through
+//! `fin_ledger::BalancedTx` + `TrialBalance`, debt settlement through
+//! `fin_settlement::solve_settlement`, and FX conversion through `fin_money::Money::convert`.
+
+#![targets("x86_64-linux")]
+
+pub use fin_money::{Currency, FinError, Money, RoundingMode};
+pub use fin_settlement::Transfer;
+use fin_allocate::{apportion, distribute_even};
+use fin_ledger::{BalancedTx, Posting, TrialBalance};
+use fin_settlement::{BalanceEntry, solve_settlement};
+
+/// Split modes matching upstream Spliit
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum SplitMode {
+    Evenly,
+    ByShares,
+    ByPercentage,
+    ByAmount,
+}
+
+/// A single expense's payment record
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct PaidFor {
+    pub participant_id: u32,
+    pub shares: i128,
+}
+
+/// An expense with split metadata
+/// NOTE: Holds `Vec<PaidFor>`, so it cannot be `Copy` — it must be `Drop + Clone`.
+#[derive(Drop, Clone, PartialEq, Eq, Debug)]
+pub struct Expense {
+    pub id_bytes: Vec<u8>,
+    pub amount: i128,
+    pub split_mode: SplitMode,
+    pub paid_by: u32,
+    pub paid_for: Vec<PaidFor>,
+    pub is_reimbursement: bool,
+}
+
+/// Balance ledger entry
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct ParticipantBalance {
+    pub participant_id: u32,
+    pub paid: i128,
+    pub paid_for: i128,
+}
+
+impl ParticipantBalance {
+    #[total]
+    pub fn new(participant_id: u32) -> ParticipantBalance {
+        ParticipantBalance { participant_id, paid: 0, paid_for: 0 }
+    }
+
+    /// Net position `paid - paid_for`, computed with checked arithmetic so it is
+    /// total (no silent i128 overflow at the extremes).
+    #[total]
+    pub fn total(&self) -> Result<i128, FinError> {
+        match self.paid.checked_sub(self.paid_for) {
+            Some(v) => Ok(v),
+            None => Err(FinError::Overflow),
+        }
+    }
+}
+
+/// Share allocation: maps participant_id to their share amount
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct ShareAllocation {
+    pub participant_id: u32,
+    pub share: i128,
+}
+
+/// Evenly distribute `amount` across `count` participants (integer count only,
+/// fixing upstream Spliit Bug #3 where fractional `count` crashed with TypeError).
+#[total]
+pub fn distribute_amount(amount: i128, count: usize) -> Result<Vec<i128>, FinError> {
+    distribute_even(amount, count)
+}
+
+/// FNV-1a 32-bit hash for expense id bytes (exact, deterministic, total)
+#[total]
+pub fn hash_expense_id_bytes(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c9dc5;
+    for &b in bytes {
+        hash = hash ^ (b as u32);
+        hash = hash.wrapping_mul(0x01000193);
+    }
+    hash
+}
+
+/// Convert a u64 expense id to byte vector and hash it
+#[total]
+pub fn hash_expense_id_u64(id: u64) -> u32 {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut val = id;
+    'encode: while val > 0 {
+        bytes.push((val & 0xFF) as u8);
+        val >>= 8;
+    }
+    if bytes.len() == 0 {
+        bytes.push(0);
+    }
+    hash_expense_id_bytes(bytes.as_slice())
+}
+
+/// Convert SplitMode from upstream enum
+#[total]
+pub fn split_mode_from_str(mode: &str) -> Result<SplitMode, FinError> {
+    if mode == "EVENLY" {
+        Ok(SplitMode::Evenly)
+    } else if mode == "BY_SHARES" {
+        Ok(SplitMode::ByShares)
+    } else if mode == "BY_PERCENTAGE" {
+        Ok(SplitMode::ByPercentage)
+    } else if mode == "BY_AMOUNT" {
+        Ok(SplitMode::ByAmount)
+    } else {
+        Err(FinError::InvalidSplitRatio)
+    }
+}
+
+/// Get the share amount per participant for an expense
+///
+/// Delegates to fin_allocate::apportion for penny-conserving allocation.
+/// Rejects empty paidFor, duplicate participants, and non-positive shares.
+#[total]
+pub fn get_expense_shares(expense: &Expense) -> Result<Vec<ShareAllocation>, FinError> {
+    let n = expense.paid_for.len();
+    if n == 0 {
+        return Err(FinError::InvalidRatios);
+    }
+
+    // Validate: check for duplicates and build weights
+    let mut weights: Vec<i128> = Vec::new();
+    let mut participant_ids: Vec<u32> = Vec::new();
+
+    let mut i: usize = 0;
+    'validate: while i < n {
+        let pf = expense.paid_for[i];
+        if pf.shares <= 0 {
+            return Err(FinError::InvalidSplitRatio);
+        }
+
+        // Check for duplicates (fixes upstream Bug #4)
+        let mut j: usize = 0;
+        'dup_check: while j < i {
+            if participant_ids[j] == pf.participant_id {
+                return Err(FinError::DuplicateParticipant);
+            }
+            j += 1;
+        }
+
+        match expense.split_mode {
+            SplitMode::Evenly => {
+                weights.push(1);
+            }
+            _ => {
+                weights.push(pf.shares);
+            }
+        }
+
+        participant_ids.push(pf.participant_id);
+        i += 1;
+    }
+
+    // Compute deterministic offset using FNV-1a hash of id_bytes
+    let hash = hash_expense_id_bytes(expense.id_bytes.as_slice());
+    let offset = (hash as usize) % n;
+
+    // Delegate to fin_allocate for penny-conserving split
+    let allocations_result = apportion(expense.amount, weights.as_slice(), offset)?;
+    if allocations_result.len() != n {
+        return Err(FinError::InvalidRatios);
+    }
+
+    // Build ShareAllocation entries directly, then insertion-sort by participant_id
+    let mut result: Vec<ShareAllocation> = Vec::new();
+    let mut m: usize = 0;
+    'build: while m < n {
+        result.push(ShareAllocation {
+            participant_id: participant_ids[m],
+            share: allocations_result[m],
+        });
+        m += 1;
+    }
+
+    // Insertion sort result in-place by participant_id (deterministic order)
+    let mut k: usize = 1;
+    'sort: while k < n {
+        let key = result[k];
+        let mut pos = k;
+        'shift: while pos > 0 && result[pos - 1].participant_id > key.participant_id {
+            result[pos] = result[pos - 1];
+            pos -= 1;
+        }
+        result[pos] = key;
+        k += 1;
+    }
+
+    Ok(result)
+}
+
+/// Convert a TrialBalance snapshot into ParticipantBalance entries (checked arithmetic).
+#[total]
+fn trial_balance_to_participants(tb: &TrialBalance) -> Result<Vec<ParticipantBalance>, FinError> {
+    let mut ledger: Vec<ParticipantBalance> = Vec::new();
+    let entries = tb.entries();
+
+    let mut p: usize = 0;
+    'participants: while p < entries.len() {
+        let entry = entries[p];
+
+        let mut found = false;
+        let mut q: usize = 0;
+        'find: while q < ledger.len() {
+            if ledger[q].participant_id == entry.account_id {
+                if entry.balance < 0 {
+                    let abs_val = match entry.balance.checked_neg() {
+                        Some(v) => v,
+                        None => return Err(FinError::Overflow),
+                    };
+                    match ledger[q].paid_for.checked_add(abs_val) {
+                        Some(v) => ledger[q].paid_for = v,
+                        None => return Err(FinError::Overflow),
+                    }
+                } else {
+                    match ledger[q].paid.checked_add(entry.balance) {
+                        Some(v) => ledger[q].paid = v,
+                        None => return Err(FinError::Overflow),
+                    }
+                }
+                found = true;
+                break;
+            }
+            q += 1;
+        }
+
+        if !found {
+            let mut participant = ParticipantBalance::new(entry.account_id);
+            if entry.balance < 0 {
+                let abs_val = match entry.balance.checked_neg() {
+                    Some(v) => v,
+                    None => return Err(FinError::Overflow),
+                };
+                participant.paid_for = abs_val;
+            } else {
+                participant.paid = entry.balance;
+            }
+            ledger.push(participant);
+        }
+
+        p += 1;
+    }
+
+    Ok(ledger)
+}
+
+/// Compute group balances from expenses using fin_ledger (double-entry accounting!)
+///
+/// Every expense is routed through:
+/// 1. get_expense_shares (which delegates to fin_allocate::apportion)
+/// 2. Create Postings: +expense.amount for paid_by, -share for each paid_for
+/// 3. Validate as fin_ledger::BalancedTx (sum = 0 per currency)
+/// 4. Apply to fin_ledger::TrialBalance (atomic, checked overflow)
+///
+/// This ensures rattle-spliit shares the EXACT SAME verified double-entry ledger core
+/// as rattle-beancount!
+#[total]
+pub fn get_balances(expenses: &[Expense], currency: Currency) -> Result<Vec<ParticipantBalance>, FinError> {
+    let currency_id = currency.code;
+    let mut trial_balance = TrialBalance::new();
+
+    let mut i: usize = 0;
+    'expenses: while i < expenses.len() {
+        let expense = &expenses[i];
+
+        let shares = get_expense_shares(expense)?;
+
+        let mut postings: Vec<Posting> = Vec::new();
+        let mut j: usize = 0;
+        'debits: while j < shares.len() {
+            let alloc = shares[j];
+            let neg_share = match alloc.share.checked_neg() {
+                Some(n) => n,
+                None => return Err(FinError::Overflow),
+            };
+            postings.push(Posting {
+                account_id: alloc.participant_id,
+                currency_id,
+                amount: neg_share,
+            });
+            j += 1;
+        }
+
+        postings.push(Posting {
+            account_id: expense.paid_by,
+            currency_id,
+            amount: expense.amount,
+        });
+
+        let balanced_tx = BalancedTx::validate(postings)?;
+        trial_balance.apply(&balanced_tx)?;
+
+        i += 1;
+    }
+
+    trial_balance_to_participants(&trial_balance)
+}
+
+/// Compute suggested reimbursements to settle all debts (strictly positive, exact!)
+///
+/// Delegates directly to fin_settlement::solve_settlement.
+#[total]
+pub fn get_suggested_reimbursements(
+    balances: &[ParticipantBalance],
+) -> Result<Vec<Transfer>, FinError> {
+    let mut entries: Vec<BalanceEntry> = Vec::new();
+
+    let mut i: usize = 0;
+    'convert: while i < balances.len() {
+        let bal = balances[i];
+        let net = bal.total()?;
+        entries.push(BalanceEntry {
+            participant_id: bal.participant_id,
+            net,
+        });
+        i += 1;
+    }
+
+    solve_settlement(entries.as_slice())
+}
+
+/// Compute public balances (reimbursement view) using fin_ledger
+#[total]
+pub fn get_public_balances(reimbursements: &[(u32, u32, i128)]) -> Result<Vec<ParticipantBalance>, FinError> {
+    let mut trial_balance = TrialBalance::new();
+    let currency_id = 0;
+
+    let mut i: usize = 0;
+    'transfers: while i < reimbursements.len() {
+        let (from, to, amount) = reimbursements[i];
+        let neg_amount = match amount.checked_neg() {
+            Some(n) => n,
+            None => return Err(FinError::Overflow),
+        };
+
+        let mut postings: Vec<Posting> = Vec::new();
+        postings.push(Posting {
+            account_id: from,
+            currency_id,
+            amount: neg_amount,
+        });
+        postings.push(Posting {
+            account_id: to,
+            currency_id,
+            amount,
+        });
+
+        let balanced_tx = BalancedTx::validate(postings)?;
+        trial_balance.apply(&balanced_tx)?;
+
+        i += 1;
+    }
+
+    trial_balance_to_participants(&trial_balance)
+}
+
+/// Total group spending (excluding reimbursements)
+#[total]
+pub fn get_total_group_spending(expenses: &[Expense]) -> Result<i128, FinError> {
+    let mut total: i128 = 0;
+    let mut i: usize = 0;
+    'sum: while i < expenses.len() {
+        if !expenses[i].is_reimbursement {
+            match total.checked_add(expenses[i].amount) {
+                Some(v) => total = v,
+                None => return Err(FinError::Overflow),
+            }
+        }
+        i += 1;
+    }
+    Ok(total)
+}
+
+/// Total share for a user across all expenses
+#[total]
+pub fn get_total_user_share(
+    user_id: u32,
+    expenses: &[Expense],
+) -> Result<i128, FinError> {
+    let mut total: i128 = 0;
+    let mut i: usize = 0;
+    'sum: while i < expenses.len() {
+        let expense = &expenses[i];
+        if !expense.is_reimbursement {
+            let shares = get_expense_shares(expense)?;
+            let mut j: usize = 0;
+            'find: while j < shares.len() {
+                if shares[j].participant_id == user_id {
+                    match total.checked_add(shares[j].share) {
+                        Some(v) => total = v,
+                        None => return Err(FinError::Overflow),
+                    }
+                    break;
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    Ok(total)
+}
+
+/// Convert amount from one currency to another using exact decimal arithmetic
+/// (Fixes upstream Bug #8: binary-float 1.005 -> 1.00 instead of 1.01!)
+#[total]
+pub fn convert_to_group_currency(
+    original_amount: i128,
+    original_currency: Currency,
+    rate_num: i128,
+    rate_scale: u8,
+    target_currency: Currency,
+    mode: RoundingMode,
+) -> Result<Money, FinError> {
+    let money = Money::new(original_amount, original_currency, original_currency.exponent)?;
+    money.convert(target_currency, rate_num, rate_scale, mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fin_allocate::sum_slice;
+
+    #[test]
+    fn test_distribute_amount_conserves_pennies() {
+        let shares = distribute_amount(10000, 3).unwrap();
+        assert!(shares.len() == 3);
+        assert!(sum_slice(shares.as_slice()).unwrap() == 10000);
+    }
+
+    #[test]
+    fn test_bug3_distribute_amount_zero_rejected() {
+        let res = distribute_amount(100, 0);
+        assert!(matches!(res, Err(FinError::InvalidRatios)));
+    }
+
+    #[test]
+    fn test_bug1_empty_paid_for_rejected() {
+        let exp = Expense {
+            id_bytes: vec![1u8],
+            amount: 10000,
+            split_mode: SplitMode::Evenly,
+            paid_by: 1,
+            paid_for: Vec::new(),
+            is_reimbursement: false,
+        };
+        let res = get_expense_shares(&exp);
+        assert!(matches!(res, Err(FinError::InvalidRatios)));
+        let bal = get_balances(&[exp], Currency::usd());
+        assert!(matches!(bal, Err(FinError::InvalidRatios)));
+    }
+
+    #[test]
+    fn test_bug4_duplicate_participant_rejected() {
+        let exp = Expense {
+            id_bytes: vec![2u8],
+            amount: 100,
+            split_mode: SplitMode::Evenly,
+            paid_by: 1,
+            paid_for: vec![
+                PaidFor { participant_id: 1, shares: 1 },
+                PaidFor { participant_id: 1, shares: 1 },
+                PaidFor { participant_id: 2, shares: 1 },
+            ],
+            is_reimbursement: false,
+        };
+        let res = get_expense_shares(&exp);
+        assert!(matches!(res, Err(FinError::DuplicateParticipant)));
+    }
+
+    #[test]
+    fn test_bug5_negative_and_zero_shares_rejected() {
+        let exp_neg = Expense {
+            id_bytes: vec![3u8],
+            amount: 100,
+            split_mode: SplitMode::ByShares,
+            paid_by: 1,
+            paid_for: vec![
+                PaidFor { participant_id: 1, shares: 1 },
+                PaidFor { participant_id: 2, shares: -2 },
+            ],
+            is_reimbursement: false,
+        };
+        assert!(matches!(get_expense_shares(&exp_neg), Err(FinError::InvalidSplitRatio)));
+
+        // Bug #7: 0.004% rounded down to 0 shares is rejected rather than stored as 0
+        let exp_zero = Expense {
+            id_bytes: vec![4u8],
+            amount: 100,
+            split_mode: SplitMode::ByPercentage,
+            paid_by: 1,
+            paid_for: vec![
+                PaidFor { participant_id: 1, shares: 0 },
+                PaidFor { participant_id: 2, shares: 10000 },
+            ],
+            is_reimbursement: false,
+        };
+        assert!(matches!(get_expense_shares(&exp_zero), Err(FinError::InvalidSplitRatio)));
+    }
+
+    #[test]
+    fn test_bug2_and_2b_unbalanced_settlement_rejected_no_negative_transfer() {
+        // Bug #2: {alice: -100, bob: +150} sums to +50 != 0
+        let unbalanced_a = [
+            ParticipantBalance { participant_id: 1, paid: 0, paid_for: 100 },
+            ParticipantBalance { participant_id: 2, paid: 150, paid_for: 0 },
+        ];
+        assert!(matches!(
+            get_suggested_reimbursements(&unbalanced_a),
+            Err(FinError::UnbalancedLedger)
+        ));
+
+        // Bug #2b: {alice: +100, bob: +50} emitted NEGATIVE reimbursement -50 upstream
+        let unbalanced_b = [
+            ParticipantBalance { participant_id: 1, paid: 100, paid_for: 0 },
+            ParticipantBalance { participant_id: 2, paid: 50, paid_for: 0 },
+        ];
+        assert!(matches!(
+            get_suggested_reimbursements(&unbalanced_b),
+            Err(FinError::UnbalancedLedger)
+        ));
+    }
+
+    #[test]
+    fn test_bug6_deterministic_sorted_shares_and_reimbursements() {
+        // Reverse participant ID order in input -> output must be sorted deterministically
+        let exp = Expense {
+            id_bytes: vec![9u8, 8u8, 7u8],
+            amount: 1000,
+            split_mode: SplitMode::ByShares,
+            paid_by: 3,
+            paid_for: vec![
+                PaidFor { participant_id: 3, shares: 3 },
+                PaidFor { participant_id: 1, shares: 1 },
+                PaidFor { participant_id: 2, shares: 2 },
+            ],
+            is_reimbursement: false,
+        };
+        let shares = get_expense_shares(&exp).unwrap();
+        assert!(shares.len() == 3);
+        assert!(shares[0].participant_id == 1);
+        assert!(shares[1].participant_id == 2);
+        assert!(shares[2].participant_id == 3);
+        let total = shares[0].share
+            .checked_add(shares[1].share)
+            .and_then(|s| s.checked_add(shares[2].share));
+        assert!(total == Some(1000));
+    }
+
+    #[test]
+    fn test_bug8_exact_currency_conversion_1_005() {
+        // Upstream JS: convertToGroupCurrency(1.005, rate=1, decimals=2) -> "1.00" (binary float bug)
+        // Rattle exact decimal: 1005 @ scale 3 * 1 -> HalfUp @ scale 2 = 101 ($1.01)
+        let src = Currency::new(0x555344, 10, 3).unwrap();
+        let dst = Currency::usd(); // scale 2
+        let res = convert_to_group_currency(1005, src, 1, 0, dst, RoundingMode::HalfUp).unwrap();
+        let rounded = res.transform_scale(2, RoundingMode::HalfUp).unwrap();
+        assert!(rounded.amount == 101);
+        assert!(rounded.scale == 2);
+    }
+
+    #[test]
+    fn test_end_to_end_balances_and_settlement_zero_sum() {
+        let expenses = vec![
+            Expense {
+                id_bytes: vec![1u8],
+                amount: 10000,
+                split_mode: SplitMode::Evenly,
+                paid_by: 1,
+                paid_for: vec![
+                    PaidFor { participant_id: 1, shares: 1 },
+                    PaidFor { participant_id: 2, shares: 1 },
+                    PaidFor { participant_id: 3, shares: 1 },
+                ],
+                is_reimbursement: false,
+            },
+            Expense {
+                id_bytes: vec![2u8],
+                amount: 3000,
+                split_mode: SplitMode::Evenly,
+                paid_by: 2,
+                paid_for: vec![
+                    PaidFor { participant_id: 2, shares: 1 },
+                    PaidFor { participant_id: 3, shares: 1 },
+                ],
+                is_reimbursement: false,
+            },
+        ];
+
+        let spending = get_total_group_spending(expenses.as_slice()).unwrap();
+        assert!(spending == 13000);
+
+        let u1 = get_total_user_share(1, expenses.as_slice()).unwrap();
+        let u2 = get_total_user_share(2, expenses.as_slice()).unwrap();
+        let u3 = get_total_user_share(3, expenses.as_slice()).unwrap();
+        assert!(u1.checked_add(u2).and_then(|s| s.checked_add(u3)) == Some(13000));
+
+        let balances = get_balances(expenses.as_slice(), Currency::usd()).unwrap();
+        let xfers = get_suggested_reimbursements(balances.as_slice()).unwrap();
+        assert!(xfers.len() > 0);
+        // Every transfer is strictly positive by type invariant (Transfer.amount > 0)
+        for x in xfers.as_slice() {
+            assert!(x.amount > 0);
+            assert!(x.from != x.to);
+        }
+    }
+
+    #[test]
+    fn test_public_balances_zero_sum() {
+        let reimbs = [(2u32, 1u32, 3333i128), (3u32, 1u32, 3333i128)];
+        let bals = get_public_balances(&reimbs).unwrap();
+        assert!(bals.len() == 3);
+        let mut sum: i128 = 0;
+        for b in bals.as_slice() {
+            let net = b.total().unwrap();
+            sum = sum.checked_add(net).unwrap();
+        }
+        assert!(sum == 0);
+    }
+
+    #[test]
+    fn test_split_mode_parsing() {
+        assert!(matches!(split_mode_from_str("EVENLY"), Ok(SplitMode::Evenly)));
+        assert!(matches!(split_mode_from_str("BY_SHARES"), Ok(SplitMode::ByShares)));
+        assert!(matches!(split_mode_from_str("BY_PERCENTAGE"), Ok(SplitMode::ByPercentage)));
+        assert!(matches!(split_mode_from_str("BY_AMOUNT"), Ok(SplitMode::ByAmount)));
+        assert!(matches!(split_mode_from_str("INVALID"), Err(FinError::InvalidSplitRatio)));
+    }
+}

@@ -1,0 +1,117 @@
+// Copyright 2026 rattle-spliit contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! CLI demo: run verified Spliit expense splitting, double-entry balances, and settlement.
+
+#![targets("x86_64-linux")]
+
+use rattle_spliit::{
+    Currency, Expense, PaidFor, RoundingMode, SplitMode,
+    convert_to_group_currency, distribute_amount, get_balances,
+    get_suggested_reimbursements, get_total_group_spending, get_total_user_share,
+};
+
+#[unconfined]
+pub fn main() {
+    println!("=== Rattle Spliit CLI Demo ===\n");
+
+    // Demo 1: Even split of $100 among 3 people
+    println!("1. Even split of 10000 cents ($100) among 3 participants:");
+    let shares_result = distribute_amount(10000, 3).unwrap();
+    assert!(shares_result.len() == 3);
+    println!(
+        "   Shares: [{}, {}, {}]",
+        shares_result[0], shares_result[1], shares_result[2]
+    );
+
+    // Demo 2: Create expenses and compute balances via fin_ledger::TrialBalance
+    println!("\n2. Expense tracking with verified penny conservation:");
+    let alice: u32 = 1;
+    let bob: u32 = 2;
+    let charlie: u32 = 3;
+
+    let expenses: Vec<Expense> = vec![
+        Expense {
+            id_bytes: vec![1u8],
+            amount: 10000,
+            split_mode: SplitMode::Evenly,
+            paid_by: alice,
+            paid_for: vec![
+                PaidFor { participant_id: alice, shares: 1 },
+                PaidFor { participant_id: bob, shares: 1 },
+                PaidFor { participant_id: charlie, shares: 1 },
+            ],
+            is_reimbursement: false,
+        },
+        Expense {
+            id_bytes: vec![2u8],
+            amount: 3000,
+            split_mode: SplitMode::Evenly,
+            paid_by: bob,
+            paid_for: vec![
+                PaidFor { participant_id: bob, shares: 1 },
+                PaidFor { participant_id: charlie, shares: 1 },
+            ],
+            is_reimbursement: false,
+        },
+    ];
+
+    let total_spending = get_total_group_spending(expenses.as_slice()).unwrap();
+    println!("   Total group spending: {} cents", total_spending);
+
+    let balances_result = get_balances(expenses.as_slice(), Currency::usd()).unwrap();
+    println!("\n   Group balances (zero-sum verified via fin_ledger):");
+    for bal in balances_result.as_slice() {
+        let net = bal.total().unwrap();
+        println!(
+            "   Participant {}: paid={}, paid_for={}, net={}",
+            bal.participant_id, bal.paid, bal.paid_for, net
+        );
+    }
+
+    // Demo 3: Settlement solver (strictly positive transfers via fin_settlement)
+    println!("\n3. Suggested reimbursements (verified strictly positive):");
+    let reimbursements = get_suggested_reimbursements(balances_result.as_slice()).unwrap();
+    println!("   Transfers needed: {}", reimbursements.len());
+    for transfer in reimbursements.as_slice() {
+        println!(
+            "   Transfer: participant {} -> participant {} (amount: {})",
+            transfer.from, transfer.to, transfer.amount
+        );
+    }
+
+    // Demo 4: Currency conversion (exact decimal, fixes 1.005 float bug!)
+    println!("\n4. Currency conversion (exact decimal arithmetic):");
+    let src = Currency::new(0x555344, 10, 3).unwrap();
+    let dst = Currency::usd();
+    let converted = convert_to_group_currency(
+        1005,
+        src,
+        1,
+        0,
+        dst,
+        RoundingMode::HalfUp,
+    )
+    .unwrap()
+    .transform_scale(2, RoundingMode::HalfUp)
+    .unwrap();
+    println!(
+        "   $1.005 USD @ 1.0 (HalfUp) = {} cents (fixes JS 1.00 bug!)",
+        converted.amount
+    );
+
+    // Demo 5: Individual user share tracking
+    println!("\n5. Individual user share tracking:");
+    let alice_share = get_total_user_share(alice, expenses.as_slice()).unwrap();
+    let bob_share = get_total_user_share(bob, expenses.as_slice()).unwrap();
+    let charlie_share = get_total_user_share(charlie, expenses.as_slice()).unwrap();
+    let sum_shares = alice_share
+        .checked_add(bob_share)
+        .and_then(|s| s.checked_add(charlie_share));
+    println!("   Alice's share: {}", alice_share);
+    println!("   Bob's share: {}", bob_share);
+    println!("   Charlie's share: {}", charlie_share);
+    println!("   Sum of shares: {:?}", sum_shares);
+
+    println!("\n=== All verified financial operations completed! ===");
+}

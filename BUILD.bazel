@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rattle_spliit",
+    srcs = glob(["src/**/*.rt"]),
+    deps = [
+        "@rattle//library/std",
+        "@rattle_fin//money:fin_money",
+        "@rattle_fin//allocate:fin_allocate",
+        "@rattle_fin//settlement:fin_settlement",
+        "@rattle_fin//ledger:fin_ledger",
+    ],
+)
+
+rattle_test(
+    name = "rattle_spliit_test",
+    size = "small",
+    crate = ":rattle_spliit",
+)

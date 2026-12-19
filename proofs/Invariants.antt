@@ -1,0 +1,86 @@
+-- Copyright 2026 rattle-spliit contributors
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rattle_spliit.crate.given use
+    get_balances-given,
+    get_expense_shares-given,
+    get_public_balances-given,
+    get_suggested_reimbursements-given,
+    get_total_group_spending-given,
+    get_total_user_share-given,
+    hash_expense_id_bytes-given,
+    hash_expense_id_u64-given,
+    trial_balance_to_participants-given
+from RattleGenerated.Prelude use length, ⊤, ◌-◌, ◌≡◌, ◌≤◌
+
+abbrev pub hash_expense_id_bytes {𝓁} : hash_expense_id_bytes-given {𝓁, _}
+hash_expense_id_bytes = record {
+  loop-b = λ now. ⊤;
+}
+
+abbrev pub hash_expense_id_u64 {𝓁} : hash_expense_id_u64-given {𝓁, _}
+hash_expense_id_u64 = record {
+  encode = λ now. ⊤;
+  encode-measure = λ now. now.val;
+}
+
+abbrev pub get_expense_shares {𝓁} : get_expense_shares-given {𝓁, _}
+get_expense_shares = record {
+  validate = λ now. (now.i ≤ now.n)
+      × (length now.weights ≡ now.i)
+      × (length now.participant_ids ≡ now.i);
+  validate-measure = λ now. now.n - now.i;
+  dup_check = λ now. now.j ≤ now.i;
+  dup_check-measure = λ now. now.i - now.j;
+  build = λ now. (now.m ≤ now.n) × (length now.result ≡ now.m);
+  build-measure = λ now. now.n - now.m;
+  sort = λ now. (now.k ≤ now.n) × (length now.result ≡ now.n);
+  sort-measure = λ now. now.n - now.k;
+  shift = λ now. (now.pos ≤ now.k) × (length now.result ≡ now.n);
+  shift-measure = λ now. now.pos;
+}
+
+abbrev pub trial_balance_to_participants {𝓁} : trial_balance_to_participants-given {𝓁, _}
+trial_balance_to_participants = record {
+  participants = λ now. now.p ≤ length now.entries.now;
+  participants-measure = λ now. length now.entries - now.p;
+  find = λ now. now.q ≤ length now.ledger;
+  find-measure = λ now. length now.ledger - now.q;
+}
+
+abbrev pub get_balances {𝓁} : get_balances-given {𝓁, _}
+get_balances = record {
+  expenses = λ now. now.i ≤ length now.expenses.now;
+  expenses-measure = λ now. length now.expenses - now.i;
+  debits = λ now. (now.j ≤ length now.shares) × (length now.postings ≡ now.j);
+  debits-measure = λ now. length now.shares - now.j;
+}
+
+abbrev pub get_suggested_reimbursements {𝓁} : get_suggested_reimbursements-given {𝓁, _}
+get_suggested_reimbursements = record {
+  convert = λ now. (now.i ≤ length now.balances.now) × (length now.entries ≡ now.i);
+  convert-measure = λ now. length now.balances - now.i;
+}
+
+abbrev pub get_public_balances {𝓁} : get_public_balances-given {𝓁, _}
+get_public_balances = record {
+  transfers = λ now. now.i ≤ length now.reimbursements.now;
+  transfers-measure = λ now. length now.reimbursements - now.i;
+}
+
+abbrev pub get_total_group_spending {𝓁} : get_total_group_spending-given {𝓁, _}
+get_total_group_spending = record {
+  sum = λ now. now.i ≤ length now.expenses.now;
+  sum-measure = λ now. length now.expenses - now.i;
+}
+
+abbrev pub get_total_user_share {𝓁} : get_total_user_share-given {𝓁, _}
+get_total_user_share = record {
+  sum = λ now. now.i ≤ length now.expenses.now;
+  sum-measure = λ now. length now.expenses - now.i;
+  find = λ now. now.j ≤ length now.shares;
+  find-measure = λ now. length now.shares - now.j;
+}

@@ -1,0 +1,17 @@
+module(
+    name = "rattle_spliit",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle", version = "1.0.0")
+bazel_dep(name = "rattle_fin", version = "1.0.0")
+
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
+
+local_path_override(
+    module_name = "rattle_fin",
+    path = "../rattle-fin",
+)

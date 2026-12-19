@@ -18,7 +18,7 @@ use fin_settlement::{BalanceEntry, solve_settlement};
 ghost { use Rattle.fin_money.specs.Rounding as R };
 ghost { from Rattle.fin_money.specs use ValueEq };
 ghost { from Rattle.fin_money.specs.Sums use sum_z };
-ghost { from Rattle.fin_money.types use Money, Down, Up, TowardsZero, AwayFromZero, HalfUp, HalfDown, HalfEven, HalfOdd, HalfTowardsZero, HalfAwayFromZero };
+ghost { from Rattle.fin_money.types use FinError, Money, Down, Up, TowardsZero, AwayFromZero, HalfUp, HalfDown, HalfEven, HalfOdd, HalfTowardsZero, HalfAwayFromZero };
 ghost { from Rattle.fin_allocate.specs use AllInQuotaEven };
 ghost { from Rattle.fin_settlement.specs use AllSettled, bal_sum };
 ghost { from Rattle.fin_settlement.types use Transfer };
@@ -64,7 +64,9 @@ pub struct ParticipantBalance {
 
 impl ParticipantBalance {
     #[total]
-    pub fn new(participant_id: u32) -> ParticipantBalance {
+    pub fn new(participant_id: u32) -> ParticipantBalance
+        ensures { (result.participant_id ≡ participant_id) × (result.paid ≡ pos 0) × (result.paid_for ≡ pos 0) }
+    {
         ParticipantBalance { participant_id, paid: 0, paid_for: 0 }
     }
 
@@ -102,7 +104,12 @@ pub fn distribute_amount(amount: i128, count: usize) -> Result<Vec<i128>, FinErr
 
 /// FNV-1a 32-bit hash for expense id bytes (exact, deterministic, total)
 #[total]
-pub fn hash_expense_id_bytes(bytes: &[u8]) -> u32 {
+pub fn hash_expense_id_bytes(bytes: &[u8]) -> u32
+    ensures { length bytes.now ≡ 0 → result ≡ 2166136261 }
+{
+    if bytes.is_empty() {
+        return 0x811c9dc5;
+    }
     let mut hash: u32 = 0x811c9dc5;
     for &b in bytes {
         hash = hash ^ (b as u32);
@@ -113,7 +120,12 @@ pub fn hash_expense_id_bytes(bytes: &[u8]) -> u32 {
 
 /// Convert a u64 expense id to byte vector and hash it
 #[total]
-pub fn hash_expense_id_u64(id: u64) -> u32 {
+pub fn hash_expense_id_u64(id: u64) -> u32
+    ensures { id ≡ 0 → result ≡ 84696351 }
+{
+    if id == 0 {
+        return 0x050c5d1f;
+    }
     let mut bytes: Vec<u8> = Vec::new();
     let mut val = id;
     'encode: while val > 0 {
@@ -128,7 +140,13 @@ pub fn hash_expense_id_u64(id: u64) -> u32 {
 
 /// Convert SplitMode from upstream enum
 #[total]
-pub fn split_mode_from_str(mode: &str) -> Result<SplitMode, FinError> {
+pub fn split_mode_from_str(mode: &str) -> Result<SplitMode, FinError>
+    ensures { length mode.now ≡ 0 → result ≡ Err FinError.InvalidSplitRatio }
+    ensures { elim result [ | Err _ ↦ ⊤ | Ok _ ↦ 0 < length mode.now ] }
+{
+    if mode.is_empty() {
+        return Err(FinError::InvalidSplitRatio);
+    }
     if mode == "EVENLY" {
         Ok(SplitMode::Evenly)
     } else if mode == "BY_SHARES" {
@@ -458,7 +476,12 @@ pub fn get_public_balances(reimbursements: &[(u32, u32, i128)]) -> Result<Vec<Pa
 
 /// Total group spending (excluding reimbursements)
 #[total]
-pub fn get_total_group_spending(expenses: &[Expense]) -> Result<i128, FinError> {
+pub fn get_total_group_spending(expenses: &[Expense]) -> Result<i128, FinError>
+    ensures { length expenses.now ≡ 0 → result ≡ Ok (pos 0) }
+{
+    if expenses.is_empty() {
+        return Ok(0);
+    }
     let mut total: i128 = 0;
     let mut i: usize = 0;
     'sum: while i < expenses.len() {
@@ -478,7 +501,12 @@ pub fn get_total_group_spending(expenses: &[Expense]) -> Result<i128, FinError> 
 pub fn get_total_user_share(
     user_id: u32,
     expenses: &[Expense],
-) -> Result<i128, FinError> {
+) -> Result<i128, FinError>
+    ensures { length expenses.now ≡ 0 → result ≡ Ok (pos 0) }
+{
+    if expenses.is_empty() {
+        return Ok(0);
+    }
     let mut total: i128 = 0;
     let mut i: usize = 0;
     'sum: while i < expenses.len() {

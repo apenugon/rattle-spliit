@@ -4,7 +4,10 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
+from Rattle.fin_settlement.specs use bal_sum
+from Rattle.fin_settlement.types use BalanceEntry
 from Rattle.rattle_spliit.crate.given use
+    certify_zero_sum_balances-given,
     get_balances-given,
     get_expense_shares-given,
     get_public_balances-given,
@@ -14,7 +17,10 @@ from Rattle.rattle_spliit.crate.given use
     hash_expense_id_bytes-given,
     hash_expense_id_u64-given,
     trial_balance_to_participants-given
-from RattleGenerated.Prelude use length, ⊤, ◌-◌, ◌≡◌, ◌≤◌
+from Rattle.rattle_spliit.specs use MatchesEntries, SortedPrefix
+from Rattle.rattle_spliit.types use ParticipantBalance, ShareAllocation
+from RattleGenerated.Prelude use length, ⊤, ◌-◌, ◌-ℤ◌, ◌≡◌, ◌≤◌
+from native.List use take
 
 abbrev pub hash_expense_id_bytes {𝓁} : hash_expense_id_bytes-given {𝓁, _}
 hash_expense_id_bytes = record {
@@ -41,6 +47,17 @@ get_expense_shares = record {
   sort-measure = λ now. now.n - now.k;
   shift = λ now. (now.pos ≤ now.k) × (length now.result ≡ now.n);
   shift-measure = λ now. now.pos;
+  certify_shares = λ now. (now.c ≤ now.n)
+      × (now.sum_check ≡ bal_sum (λ (s : ShareAllocation). s.share) (take now.c now.result))
+      × SortedPrefix (λ (s : ShareAllocation). s.participant_id) now.result now.c;
+  certify_shares-measure = λ now. now.n - now.c;
+}
+
+abbrev pub certify_zero_sum_balances {𝓁} : certify_zero_sum_balances-given {𝓁, _}
+certify_zero_sum_balances = record {
+  sum_net = λ now. (now.i ≤ length now.ledger)
+      × (now.acc ≡ bal_sum (λ (b : ParticipantBalance). b.paid -ℤ b.paid_for) (take now.i now.ledger));
+  sum_net-measure = λ now. length now.ledger - now.i;
 }
 
 abbrev pub trial_balance_to_participants {𝓁} : trial_balance_to_participants-given {𝓁, _}
@@ -61,7 +78,13 @@ get_balances = record {
 
 abbrev pub get_suggested_reimbursements {𝓁} : get_suggested_reimbursements-given {𝓁, _}
 get_suggested_reimbursements = record {
-  convert = λ now. (now.i ≤ length now.balances.now) × (length now.entries ≡ now.i);
+  convert = λ now. (now.i ≤ length now.balances.now)
+      × (length now.entries ≡ now.i)
+      × MatchesEntries (λ (b : ParticipantBalance). b.participant_id)
+                       (λ (b : ParticipantBalance). b.paid -ℤ b.paid_for)
+                       (λ (e : BalanceEntry). e.participant_id)
+                       (λ (e : BalanceEntry). e.net)
+                       (take now.i now.balances.now) now.entries;
   convert-measure = λ now. length now.balances - now.i;
 }
 

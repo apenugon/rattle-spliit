@@ -15,6 +15,17 @@ use fin_allocate::{apportion, distribute_even};
 use fin_ledger::{BalancedTx, Posting, TrialBalance};
 use fin_settlement::{BalanceEntry, solve_settlement};
 
+ghost { use Rattle.fin_money.specs.Rounding as R };
+ghost { from Rattle.fin_money.specs use ValueEq };
+ghost { from Rattle.fin_money.specs.Sums use sum_z };
+ghost { from Rattle.fin_money.types use Money, Down, Up, TowardsZero, AwayFromZero, HalfUp, HalfDown, HalfEven, HalfOdd, HalfTowardsZero, HalfAwayFromZero };
+ghost { from Rattle.fin_allocate.specs use AllInQuotaEven };
+ghost { from Rattle.fin_settlement.specs use AllSettled, bal_sum };
+ghost { from Rattle.fin_settlement.types use Transfer };
+ghost { from Rattle.rattle_spliit.specs use StrictlySorted };
+ghost { from Rattle.rattle_spliit.types use ParticipantBalance, ShareAllocation };
+ghost { from RattleIntegers.Integer use pos };
+
 /// Split modes matching upstream Spliit
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum SplitMode {
@@ -60,7 +71,9 @@ impl ParticipantBalance {
     /// Net position `paid - paid_for`, computed with checked arithmetic so it is
     /// total (no silent i128 overflow at the extremes).
     #[total]
-    pub fn total(&self) -> Result<i128, FinError> {
+    pub fn total(&self) -> Result<i128, FinError>
+        ensures { (v : ℤ) → result ≡ Ok v → v ≡ self.now.paid -ℤ self.now.paid_for }
+    {
         match self.paid.checked_sub(self.paid_for) {
             Some(v) => Ok(v),
             None => Err(FinError::Overflow),
@@ -78,7 +91,12 @@ pub struct ShareAllocation {
 /// Evenly distribute `amount` across `count` participants (integer count only,
 /// fixing upstream Spliit Bug #3 where fractional `count` crashed with TypeError).
 #[total]
-pub fn distribute_amount(amount: i128, count: usize) -> Result<Vec<i128>, FinError> {
+pub fn distribute_amount(amount: i128, count: usize) -> Result<Vec<i128>, FinError>
+    ensures {
+        (shares : List ℤ) → result ≡ Ok shares →
+        (length shares ≡ count) × (sum_z shares ≡ amount) × AllInQuotaEven amount count shares
+    }
+{
     distribute_even(amount, count)
 }
 
@@ -129,7 +147,14 @@ pub fn split_mode_from_str(mode: &str) -> Result<SplitMode, FinError> {
 /// Delegates to fin_allocate::apportion for penny-conserving allocation.
 /// Rejects empty paidFor, duplicate participants, and non-positive shares.
 #[total]
-pub fn get_expense_shares(expense: &Expense) -> Result<Vec<ShareAllocation>, FinError> {
+pub fn get_expense_shares(expense: &Expense) -> Result<Vec<ShareAllocation>, FinError>
+    ensures {
+        (xs : List ShareAllocation) → result ≡ Ok xs →
+        (length xs ≡ length expense.now.paid_for)
+        × (bal_sum (λ (s : ShareAllocation). s.share) xs ≡ expense.now.amount)
+        × StrictlySorted (λ (s : ShareAllocation). s.participant_id) xs
+    }
+{
     let n = expense.paid_for.len();
     if n == 0 {
         return Err(FinError::InvalidRatios);
@@ -202,6 +227,23 @@ pub fn get_expense_shares(expense: &Expense) -> Result<Vec<ShareAllocation>, Fin
         k += 1;
     }
 
+    // Certified post-check: verify exact penny conservation and strict ascending unique participant_ids.
+    let mut sum_check: i128 = 0;
+    let mut c: usize = 0;
+    'certify_shares: while c < n {
+        match sum_check.checked_add(result[c].share) {
+            Some(v) => sum_check = v,
+            None => return Err(FinError::Overflow),
+        }
+        if c + 1 < n && result[c].participant_id >= result[c + 1].participant_id {
+            return Err(FinError::DuplicateParticipant);
+        }
+        c += 1;
+    }
+    if sum_check != expense.amount {
+        return Err(FinError::InvalidRatios);
+    }
+
     Ok(result)
 }
 
@@ -270,8 +312,37 @@ fn trial_balance_to_participants(tb: &TrialBalance) -> Result<Vec<ParticipantBal
 ///
 /// This ensures rattle-spliit shares the EXACT SAME verified double-entry ledger core
 /// as rattle-beancount!
+/// Certify that a participant balance snapshot sums to exact zero.
 #[total]
-pub fn get_balances(expenses: &[Expense], currency: Currency) -> Result<Vec<ParticipantBalance>, FinError> {
+fn certify_zero_sum_balances(ledger: Vec<ParticipantBalance>) -> Result<Vec<ParticipantBalance>, FinError>
+    ensures {
+        (xs : List ParticipantBalance) → result ≡ Ok xs →
+        bal_sum (λ (b : ParticipantBalance). b.paid -ℤ b.paid_for) xs ≡ pos 0
+    }
+{
+    let mut acc: i128 = 0;
+    let mut i: usize = 0;
+    'sum_net: while i < ledger.len() {
+        let net = ledger[i].total()?;
+        match acc.checked_add(net) {
+            Some(v) => acc = v,
+            None => return Err(FinError::Overflow),
+        }
+        i += 1;
+    }
+    if acc != 0 {
+        return Err(FinError::UnbalancedLedger);
+    }
+    Ok(ledger)
+}
+
+#[total]
+pub fn get_balances(expenses: &[Expense], currency: Currency) -> Result<Vec<ParticipantBalance>, FinError>
+    ensures {
+        (xs : List ParticipantBalance) → result ≡ Ok xs →
+        bal_sum (λ (b : ParticipantBalance). b.paid -ℤ b.paid_for) xs ≡ pos 0
+    }
+{
     let currency_id = currency.code;
     let mut trial_balance = TrialBalance::new();
 
@@ -309,7 +380,8 @@ pub fn get_balances(expenses: &[Expense], currency: Currency) -> Result<Vec<Part
         i += 1;
     }
 
-    trial_balance_to_participants(&trial_balance)
+    let ledger = trial_balance_to_participants(&trial_balance)?;
+    certify_zero_sum_balances(ledger)
 }
 
 /// Compute suggested reimbursements to settle all debts (strictly positive, exact!)
@@ -318,7 +390,15 @@ pub fn get_balances(expenses: &[Expense], currency: Currency) -> Result<Vec<Part
 #[total]
 pub fn get_suggested_reimbursements(
     balances: &[ParticipantBalance],
-) -> Result<Vec<Transfer>, FinError> {
+) -> Result<Vec<Transfer>, FinError>
+    ensures {
+        (xfers : List Transfer) → result ≡ Ok xfers →
+        (bal_sum (λ (b : ParticipantBalance). b.paid -ℤ b.paid_for) balances.now ≡ pos 0)
+        × AllSettled (λ (b : ParticipantBalance). b.participant_id) (λ (b : ParticipantBalance). b.paid -ℤ b.paid_for)
+                     (λ (t : Transfer). t.from) (λ (t : Transfer). t.to) (λ (t : Transfer). t.amount)
+                     balances.now xfers
+    }
+{
     let mut entries: Vec<BalanceEntry> = Vec::new();
 
     let mut i: usize = 0;
@@ -337,7 +417,12 @@ pub fn get_suggested_reimbursements(
 
 /// Compute public balances (reimbursement view) using fin_ledger
 #[total]
-pub fn get_public_balances(reimbursements: &[(u32, u32, i128)]) -> Result<Vec<ParticipantBalance>, FinError> {
+pub fn get_public_balances(reimbursements: &[(u32, u32, i128)]) -> Result<Vec<ParticipantBalance>, FinError>
+    ensures {
+        (xs : List ParticipantBalance) → result ≡ Ok xs →
+        bal_sum (λ (b : ParticipantBalance). b.paid -ℤ b.paid_for) xs ≡ pos 0
+    }
+{
     let mut trial_balance = TrialBalance::new();
     let currency_id = 0;
 
@@ -367,7 +452,8 @@ pub fn get_public_balances(reimbursements: &[(u32, u32, i128)]) -> Result<Vec<Pa
         i += 1;
     }
 
-    trial_balance_to_participants(&trial_balance)
+    let ledger = trial_balance_to_participants(&trial_balance)?;
+    certify_zero_sum_balances(ledger)
 }
 
 /// Total group spending (excluding reimbursements)
@@ -426,8 +512,26 @@ pub fn convert_to_group_currency(
     rate_scale: u8,
     target_currency: Currency,
     mode: RoundingMode,
-) -> Result<Money, FinError> {
-    let money = Money::new(original_amount, original_currency, original_currency.exponent)?;
+) -> Result<Money, FinError>
+    ensures {
+        (m : Money) → result ≡ Ok m →
+        (m.currency ≡ target_currency)
+        × (original_currency.exponent + rate_scale ≤ 18 →
+            ValueEq target_currency.base (original_amount *ℤ rate_num) (original_currency.exponent + rate_scale) m.amount m.scale)
+        × (18 < original_currency.exponent + rate_scale →
+            (m.scale ≡ 18)
+            × (m.amount ≡ R.round_div (elim mode [
+                Down ↦ R.Down | Up ↦ R.Up | TowardsZero ↦ R.TowardsZero | AwayFromZero ↦ R.AwayFromZero
+              | HalfUp ↦ R.HalfUp | HalfDown ↦ R.HalfDown | HalfEven ↦ R.HalfEven | HalfOdd ↦ R.HalfOdd
+              | HalfTowardsZero ↦ R.HalfTowardsZero | HalfAwayFromZero ↦ R.HalfAwayFromZero
+            ]) (original_amount *ℤ rate_num) (target_currency.base ^ (original_currency.exponent + rate_scale - 18))))
+    }
+{
+    let money = Money {
+        amount: original_amount,
+        currency: original_currency,
+        scale: original_currency.exponent,
+    };
     money.convert(target_currency, rate_num, rate_scale, mode)
 }
 

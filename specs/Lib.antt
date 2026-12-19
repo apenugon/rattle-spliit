@@ -1,12 +1,103 @@
 -- Copyright 2026 rattle-spliit contributors
 -- SPDX-License-Identifier: Apache-2.0
 
--- Mathematical specifications for rattle-spliit (re-exported from rattle-fin).
+-- Mathematical specifications for rattle-spliit (re-exported from rattle-fin + app sorting/projection helpers).
 
 pub from Rattle.fin_money.specs use ValueEq
 pub from Rattle.fin_money.specs.Sums use sum_z, sum_z-perm
-pub from Rattle.fin_allocate.specs use IsAllocation, InQuota, even_split_sum
-pub from Rattle.fin_ledger.specs use IsBalanced, PostingVal, balanced_append, currency_sum
+pub from Rattle.fin_allocate.specs use AllInQuotaEven, InQuota, IsAllocation, even_split_sum
+pub from Rattle.fin_ledger.specs use AllCurZero, IsBalanced, PostingVal, balanced_append, currency_sum
 pub from Rattle.fin_settlement.specs use
-    AllValidTransfers, BalVal, XferVal, balance_sum, settlement_step_preserves_sum,
-    single_xfer_zero_sum, valid_transfers_snoc, xfer_effect
+    AllSettled, AllValidTransfers, BalVal, XferVal, bal_sum, bal_sum-append, bal_sum-snoc,
+    bal_sum-take-step, balance_sum, settlement_step_preserves_sum, single_xfer_zero_sum,
+    take-full-gen, valid_transfers_snoc, xfer_delta, xfer_effect
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
+from native.List use elements, get_elem?, length
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+nth_some : {A : Type 0} (xs : List A) (k : ℕ) → k < length xs → (x : A) × (get_elem? xs k ≡ some x)
+nth_some [] _ lt = absurd (omega only (lt))
+nth_some (x ∷ _) zero _ = (x, refl)
+nth_some (_ ∷ xs) (suc k) lt = nth_some xs k (omega only (lt))
+
+-- Strictly ascending key order (implies deterministic ordering AND pairwise distinct participant IDs).
+abbrev pub StrictlySorted : {A : Type 0} → (A → ℕ) → List A → Type 0
+StrictlySorted {A = A} gk xs =
+    (k : ℕ) (a b : A) →
+    get_elem? xs k ≡ some a →
+    get_elem? xs (k + 1) ≡ some b →
+    gk a < gk b
+
+abbrev pub SortedPrefix : {A : Type 0} → (A → ℕ) → List A → ℕ → Type 0
+SortedPrefix {A = A} gk xs bound =
+    (k : ℕ) (a b : A) → k < bound →
+    get_elem? xs k ≡ some a →
+    get_elem? xs (k + 1) ≡ some b →
+    gk a < gk b
+
+pub SortedPrefix-zero : {A : Type 0} (gk : A → ℕ) (xs : List A) → SortedPrefix gk xs 0
+SortedPrefix-zero _ _ _ _ _ lt _ _ = absurd (omega only (lt))
+
+pub SortedPrefix-step : {A : Type 0} (gk : A → ℕ) (xs : List A) (c : ℕ)
+    → SortedPrefix gk xs c
+    → ((a b : A) → get_elem? xs c ≡ some a → get_elem? xs (c + 1) ≡ some b → gk a < gk b)
+    → SortedPrefix gk xs (c + 1)
+SortedPrefix-step _ _ c hprev hstep k a b klt ha hb =
+    let cases : (k < c) ⊎ (k ≡ c) = omega only (klt) in
+    elim cases [
+      | inl prev ↦ hprev k a b prev ha hb
+      | inr eq ↦ hstep a b (grind only (eq, ha)) (grind only (eq, hb))
+    ]
+
+pub strictly_sorted_of_prefix : {A : Type 0} (gk : A → ℕ) (xs : List A) (n : ℕ)
+    → n ≡ length xs
+    → SortedPrefix gk xs n
+    → StrictlySorted gk xs
+strictly_sorted_of_prefix _ xs n neq hpref k a b ha hb =
+    let lt_k : k < length xs = grind only (ha, elements) in
+    hpref k a b (omega only (lt_k, neq)) ha hb
+
+-- Pointwise-matching correspondence between a source list `bs` and a projected list `es`
+-- (used to transfer `bal_sum` and `AllSettled` from `BalanceEntry` back to `ParticipantBalance`).
+abbrev pub MatchesEntries : {B E : Type 0}
+    → (B → ℕ) → (B → ℤ) → (E → ℕ) → (E → ℤ) → List B → List E → Type 0
+MatchesEntries {B = B} {E = E} bi bn ei en bs es =
+    (length es ≡ length bs)
+    × ((k : ℕ) (b : B) (e : E) → get_elem? bs k ≡ some b → get_elem? es k ≡ some e
+       → (ei e ≡ bi b) × (en e ≡ bn b))
+
+pub bal_sum_of_matches : {B E : Type 0}
+    (bi : B → ℕ) (bn : B → ℤ) (ei : E → ℕ) (en : E → ℤ)
+    (bs : List B) (es : List E)
+    → MatchesEntries bi bn ei en bs es
+    → bal_sum en es ≡ bal_sum bn bs
+bal_sum_of_matches _ _ _ _ [] [] _ = std.Path.refl
+bal_sum_of_matches _ _ _ _ [] (_ ∷ _) hm = absurd (omega only (hm.0))
+bal_sum_of_matches _ _ _ _ (_ ∷ _) [] hm = absurd (omega only (hm.0))
+bal_sum_of_matches bi bn ei en (b ∷ bs) (e ∷ es) hm =
+    let head_eq : en e ≡ bn b = (hm.1 0 b e std.Path.refl std.Path.refl).1 in
+    let tail_m : MatchesEntries bi bn ei en bs es =
+      (omega only (hm.0), λ k b' e' hb he. hm.1 (Prim.Native.Nat.suc k) b' e' hb he) in
+    let tail_eq = bal_sum_of_matches bi bn ei en bs es tail_m in
+    grind only (head_eq, tail_eq)
+
+pub all_settled_of_matches : {B E T : Type 0}
+    (bi : B → ℕ) (bn : B → ℤ) (ei : E → ℕ) (en : E → ℤ)
+    (tf tt : T → ℕ) (ta : T → ℤ)
+    (bs : List B) (es : List E) (ts : List T)
+    → MatchesEntries bi bn ei en bs es
+    → AllSettled ei en tf tt ta es ts
+    → AllSettled bi bn tf tt ta bs ts
+all_settled_of_matches _ _ _ _ _ _ _ bs es _ hm hset k b hb =
+    let lt_b : k < length bs = grind only (hb, elements) in
+    let lt_e : k < length es = omega only (lt_b, hm.0) in
+    let got_e = nth_some es k lt_e in
+    let he : get_elem? es k ≡ some got_e.0 = got_e.1 in
+    let pair = hm.1 k b got_e.0 hb he in
+    let se = hset k got_e.0 he in
+    grind only (pair, se)

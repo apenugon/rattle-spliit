@@ -4,4 +4,148 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
-pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.fin_settlement.specs use
+    bal_sum-append, bal_sum-snoc, bal_sum-take-step, take-full-gen
+from Rattle.fin_settlement.types use BalanceEntry, Transfer
+from Rattle.rattle_spliit.crate.needs use
+    get_expense_shares-certify_shares-preserved-goal,
+    get_expense_shares-returns-goal,
+    get_suggested_reimbursements-convert-preserved-goal,
+    get_suggested_reimbursements-returns-goal
+from Rattle.rattle_spliit.specs use
+    MatchesEntries, SortedPrefix-step, SortedPrefix-zero, all_settled_of_matches,
+    bal_sum_of_matches, strictly_sorted_of_prefix
+from Rattle.rattle_spliit.types use ParticipantBalance, ShareAllocation
+from RattleIntegers.Integer use ℤ, ◌-ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from native.List use elements, get_elem?, length, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub matches_nil : {B E : Type 0} (bi : B → ℕ) (bn : B → ℤ) (ei : E → ℕ) (en : E → ℤ)
+    → MatchesEntries bi bn ei en [] []
+matches_nil _ _ _ _ = (refl, λ _ _ _ h _. absurd (grind only (h)))
+
+take_step_any : {A : Type 0} (xs : List A) (k : ℕ) (x : A)
+    → get_elem? xs k ≡ some x
+    → take (k + 1) xs ≡ take k xs ++ [ x ]
+take_step_any [] _ _ h = absurd (grind only (h))
+take_step_any (y ∷ _) zero x h = let eq : y ≡ x = grind only (h) in ap (λ v. [ v ]) eq
+take_step_any (y ∷ xs) (suc k) x h =
+    let s1 : suc k + 1 ≡ suc (k + 1) = omega in
+    ap (λ n. take n (y ∷ xs)) s1 ∙ ap (λ ys. y ∷ ys) (take_step_any xs k x h)
+
+pub matches_snoc : {B E : Type 0}
+    (bi : B → ℕ) (bn : B → ℤ) (ei : E → ℕ) (en : E → ℤ)
+    (bs : List B) (es : List E) (b : B) (e : E)
+    → MatchesEntries bi bn ei en bs es
+    → ei e ≡ bi b
+    → en e ≡ bn b
+    → MatchesEntries bi bn ei en (bs ++ [ b ]) (es ++ [ e ])
+matches_snoc {B = B} {E = E} bi bn ei en [] [] b e _ hi hn = (refl, go)
+  where
+    go : (k : ℕ) (b' : B) (e' : E) → get_elem? [ b ] k ≡ some b' → get_elem? [ e ] k ≡ some e' → (ei e' ≡ bi b') × (en e' ≡ bn b')
+    go zero _ _ hb he = grind only (hb, he, hi, hn)
+    go (suc _) _ _ hb _ = absurd (grind only (hb))
+matches_snoc _ _ _ _ [] (_ ∷ _) _ _ hm _ _ = absurd (omega only (hm.0))
+matches_snoc _ _ _ _ (_ ∷ _) [] _ _ hm _ _ = absurd (omega only (hm.0))
+matches_snoc {B = B} {E = E} bi bn ei en (b0 ∷ bs) (e0 ∷ es) b e hm hi hn =
+    let tail_m : MatchesEntries bi bn ei en bs es =
+      (omega only (hm.0), λ k b' e' hb he. hm.1 (suc k) b' e' hb he) in
+    let ih = matches_snoc bi bn ei en bs es b e tail_m hi hn in
+    (ap suc ih.0, go ih)
+  where
+    go : MatchesEntries bi bn ei en (bs ++ [ b ]) (es ++ [ e ])
+        → (k : ℕ) (b' : B) (e' : E)
+        → get_elem? (b0 ∷ (bs ++ [ b ])) k ≡ some b'
+        → get_elem? (e0 ∷ (es ++ [ e ])) k ≡ some e'
+        → (ei e' ≡ bi b') × (en e' ≡ bn b')
+    go _ zero b' e' hb he = hm.1 zero b' e' hb he
+    go ih (suc k') b' e' hb he = ih.1 k' b' e' hb he
+
+pub matches_take_snoc : {B E : Type 0}
+    (bi : B → ℕ) (bn : B → ℤ) (ei : E → ℕ) (en : E → ℤ)
+    (bs : List B) (es : List E) (k : ℕ) (b : B) (e : E)
+    → get_elem? bs k ≡ some b
+    → MatchesEntries bi bn ei en (take k bs) es
+    → ei e ≡ bi b
+    → en e ≡ bn b
+    → MatchesEntries bi bn ei en (take (k + 1) bs) (es ++ [ e ])
+matches_take_snoc bi bn ei en bs es k b e hb hm hi hn =
+    let ts = take_step_any bs k b hb in
+    let res = matches_snoc bi bn ei en (take k bs) es b e hm hi hn in
+    grind only (ts, res)
+
+pub ruleset default_tactic = (
+    auto, with_elements, integers,
+    bal_sum-append, bal_sum-snoc, bal_sum-take-step, take-full-gen,
+    SortedPrefix-zero, SortedPrefix-step, strictly_sorted_of_prefix,
+    matches_nil, matches_take_snoc, bal_sum_of_matches, all_settled_of_matches,
+)
+
+pub get_expense_shares-certify_shares-preserved {𝓁} : get_expense_shares-certify_shares-preserved-goal {𝓁}
+get_expense_shares-certify_shares-preserved known =
+    let step_sort = SortedPrefix-step (λ (s : ShareAllocation). s.participant_id) known.sort.result known.certify_shares.c known.certify_shares.invariant.2 (λ a b ha hb.
+      elim known.not-then-c-n.branch [
+        | inl out ↦
+            let lt_c1 : known.certify_shares.c + 1 < length known.sort.result = grind only (hb, elements) in
+            absurd (grind (default_tactic, lt_c1))
+        | inr in_b ↦
+            grind (default_tactic, ha, hb)
+      ]) in
+    ( omega only (known.certify_shares-test.is, known.c.is),
+      grind default_tactic,
+      grind (default_tactic, step_sort) )
+
+pub get_expense_shares-returns {𝓁} : get_expense_shares-returns-goal {𝓁}
+get_expense_shares-returns known xs hok =
+    let ss = strictly_sorted_of_prefix (λ (s : ShareAllocation). s.participant_id) known.sort.result known.certify_shares.c (grind default_tactic) known.certify_shares.invariant.2 in
+    ( grind default_tactic,
+      grind default_tactic,
+      grind (default_tactic, ss) )
+
+pub get_suggested_reimbursements-convert-preserved {𝓁} : get_suggested_reimbursements-convert-preserved-goal {𝓁}
+get_suggested_reimbursements-convert-preserved known =
+    let e_val : BalanceEntry = record { participant_id = known.element-balances.value.participant_id; net = known.in_ok-net.field-0; } in
+    let m = matches_take_snoc
+      (λ (b : ParticipantBalance). b.participant_id)
+      (λ (b : ParticipantBalance). b.paid -ℤ b.paid_for)
+      (λ (e : BalanceEntry). e.participant_id)
+      (λ (e : BalanceEntry). e.net)
+      known.args.balances.now known.convert.entries known.convert.i
+      known.element-balances.value e_val
+      known.element-balances.is known.convert.invariant.2 refl (grind default_tactic) in
+    ( grind default_tactic,
+      grind default_tactic,
+      grind (default_tactic, m) )
+
+pub get_suggested_reimbursements-returns {𝓁} : get_suggested_reimbursements-returns-goal {𝓁}
+get_suggested_reimbursements-returns known xfers hok =
+    let tf : take known.convert.i known.args.balances.now ≡ known.args.balances.now =
+      take-full-gen known.args.balances.now known.convert.i (grind default_tactic) in
+    let hm : MatchesEntries
+        (λ (b : ParticipantBalance). b.participant_id)
+        (λ (b : ParticipantBalance). b.paid -ℤ b.paid_for)
+        (λ (e : BalanceEntry). e.participant_id)
+        (λ (e : BalanceEntry). e.net)
+        known.args.balances.now known.convert.entries =
+      grind only (tf, known.convert.invariant.2) in
+    let sol = known.solve_settlement.ensures.value xfers hok in
+    let bsum = bal_sum_of_matches
+      (λ (b : ParticipantBalance). b.participant_id)
+      (λ (b : ParticipantBalance). b.paid -ℤ b.paid_for)
+      (λ (e : BalanceEntry). e.participant_id)
+      (λ (e : BalanceEntry). e.net)
+      known.args.balances.now known.convert.entries hm in
+    let aset = all_settled_of_matches
+      (λ (b : ParticipantBalance). b.participant_id)
+      (λ (b : ParticipantBalance). b.paid -ℤ b.paid_for)
+      (λ (e : BalanceEntry). e.participant_id)
+      (λ (e : BalanceEntry). e.net)
+      (λ (t : Transfer). t.from) (λ (t : Transfer). t.to) (λ (t : Transfer). t.amount)
+      known.args.balances.now known.convert.entries xfers hm (grind (default_tactic, sol)) in
+    ( grind (default_tactic, bsum, sol), aset )
